@@ -46,6 +46,12 @@ let galleryScrollRAF        = 0;
 let suppressNextTagOpen = false;
 let lastPinchTime       = 0;
 
+// Tag-to-tag connections
+let connectionTags = [];
+let currentConnectionPair = null;
+let seenConnectionPairs = new Set();
+let connectionTagsLoaded = false;
+
 // Tag index: lightweight per-image tag sets (no positions), used for gallery
 // filtering and counts. Populated by loadTagIndexAndCounts() on load.
 const tagSetByImageId  = new Map(); // imageId -> Set<tag>
@@ -114,6 +120,19 @@ mainImage.setAttribute('fetchpriority', 'high');
 
 const taggingView  = document.getElementById('tagging-view');
 const galleryView  = document.getElementById('gallery-view');
+const connectionsView = document.getElementById('connections-view');
+const connectionsBtn = document.getElementById('connectionsBtn');
+const galleryConnectionsBtn = document.getElementById('gallery-connections-btn');
+const connectionsTaggingBtn = document.getElementById('connections-tagging-btn');
+const connectionsGalleryBtn = document.getElementById('connections-gallery-btn');
+
+const connectionsTagA = document.getElementById('connections-tag-a');
+const connectionsTagB = document.getElementById('connections-tag-b');
+const connectionText = document.getElementById('connection-text');
+const connectionSaveBtn = document.getElementById('connection-save');
+const connectionSkipBtn = document.getElementById('connection-skip');
+const connectionStatus = document.getElementById('connection-status');
+
 const imageWrapper = document.getElementById('image-wrapper');
 const galleryGrid  = document.getElementById('gallery-grid');
 const galleryTagList = document.getElementById('gallery-tag-list');
@@ -124,7 +143,6 @@ const galleryBtn     = document.getElementById('galleryBtn');
 const clearBtn       = document.getElementById('clearBtn');
 const questionBtn    = document.getElementById('questionBtn');
 const questionPopover = document.getElementById('question-popover');
-
 
 /* =========================================================
    IMAGE URL HELPERS
@@ -185,7 +203,9 @@ let suppressHistory = false;
 
 function getAppStateSnapshot() {
   return {
-    v:   galleryView.classList.contains('hidden') ? 'tagging' : 'gallery',
+    v: !connectionsView.classList.contains('hidden')
+    ? 'connections'
+    : (galleryView.classList.contains('hidden') ? 'tagging' : 'gallery'),
     i:   images[currentIndex]?.id ?? null,
     url: images[currentIndex]?.url ?? null,
     t:  [...selectedGalleryTags],
@@ -1387,6 +1407,7 @@ function showGallery(opts = {}) {
   setActiveView('gallery');
   taggingView.classList.add('hidden');
   galleryView.classList.remove('hidden');
+  connectionsView.classList.add('hidden');
 
   if (!opts.keepFilters) { selectedGalleryTags.clear(); galleryOrderIds = null; }
 
@@ -1409,6 +1430,7 @@ function showTagging(opts = {}) {
   setActiveView('tagging');
   galleryView.classList.add('hidden');
   taggingView.classList.remove('hidden');
+  connectionsView.classList.add('hidden');
 
   clearTagElements();
   removeTagOverlay();
@@ -1416,6 +1438,264 @@ function showTagging(opts = {}) {
   if (!opts.fromHistory) pushSnapshot();
   else replaceSnapshot();
 }
+
+
+
+/* =========================================================
+   TAG-TO-TAG CONNECTIONS
+   Similar clusters: 60%
+   Different clusters: 40%
+   Uses tag_clusters as the only data source.
+   ========================================================= */
+
+let connectionPairPools = {
+  similar: [],
+  different: []
+};
+
+let connectionLoadError = false;
+
+async function loadConnectionTags() {
+  if (connectionTagsLoaded) return connectionTags;
+
+  connectionLoadError = false;
+
+  const pageSize = 1000;
+  const rows = [];
+  let from = 0;
+
+  try {
+    while (true) {
+      const { data, error } = await supabase
+        .from('tag_clusters')
+        .select('tag, cluster')
+        .range(from, from + pageSize - 1);
+
+      if (error) throw error;
+
+      rows.push(...(data || []));
+
+      if (!data || data.length < pageSize) break;
+      from += pageSize;
+    }
+
+    const clustersByTag = new Map();
+
+    rows.forEach(row => {
+      const tag = String(row.tag || '').trim().toLowerCase();
+      const cluster = String(row.cluster || '').trim();
+
+      if (!tag || !cluster) return;
+
+      if (!clustersByTag.has(tag)) {
+        clustersByTag.set(tag, new Set());
+      }
+
+      clustersByTag.get(tag).add(cluster);
+    });
+
+    connectionTags = [...clustersByTag.keys()].sort();
+
+    console.log('tag_clusters rows loaded:', rows.length);
+    console.log('distinct connection tags:', connectionTags.length);
+    console.log('sample tags:', connectionTags.slice(0, 10));
+
+    const similar = [];
+    const different = [];
+
+    for (let i = 0; i < connectionTags.length; i++) {
+      for (let j = i + 1; j < connectionTags.length; j++) {
+        const a = connectionTags[i];
+        const b = connectionTags[j];
+
+        const clustersA = clustersByTag.get(a);
+        const clustersB = clustersByTag.get(b);
+
+        const sharesCluster = [...clustersA].some(c => clustersB.has(c));
+
+        if (sharesCluster) {
+          similar.push([a, b]);
+        } else {
+          different.push([a, b]);
+        }
+      }
+    }
+
+    connectionPairPools = { similar, different };
+
+    const key = `wdys:seen-connection-pairs:${getTaggerId()}`;
+
+    try {
+      seenConnectionPairs = new Set(
+        JSON.parse(sessionStorage.getItem(key) || '[]')
+      );
+    } catch {
+      seenConnectionPairs = new Set();
+    }
+
+    connectionTagsLoaded = true;
+    return connectionTags;
+
+  } catch (error) {
+    console.error('loadConnectionTags error:', error);
+    connectionLoadError = true;
+    connectionStatus.textContent = 'could not load connection data';
+    return [];
+  }
+}
+
+function connectionPairKey(a, b) {
+  return [a, b].sort((x, y) => x.localeCompare(y)).join('|||');
+}
+
+function rememberConnectionPair(a, b) {
+  seenConnectionPairs.add(connectionPairKey(a, b));
+
+  try {
+    sessionStorage.setItem(
+      `wdys:seen-connection-pairs:${getTaggerId()}`,
+      JSON.stringify([...seenConnectionPairs])
+    );
+  } catch {}
+}
+
+function chooseConnectionPair() {
+  const categories = [
+    { name: 'similar', weight: 0.6 },
+    { name: 'different', weight: 0.4 }
+  ];
+
+  const available = categories
+    .map(category => ({
+      ...category,
+      pairs: connectionPairPools[category.name].filter(
+        pair => !seenConnectionPairs.has(connectionPairKey(...pair))
+      )
+    }))
+    .filter(category => category.pairs.length > 0);
+
+  if (!available.length) return null;
+
+  const totalWeight = available.reduce(
+    (sum, category) => sum + category.weight, 0
+  );
+
+  let random = Math.random() * totalWeight;
+  let selected = available[available.length - 1];
+
+  for (const category of available) {
+    random -= category.weight;
+    if (random < 0) {
+      selected = category;
+      break;
+    }
+  }
+
+  const pairs = selected.pairs;
+  const pair = pairs[Math.floor(Math.random() * pairs.length)];
+
+  return Math.random() < 0.5
+    ? [...pair]
+    : [pair[1], pair[0]];
+}
+
+function displayConnectionPair() {
+  currentConnectionPair = chooseConnectionPair();
+
+  connectionText.value = '';
+
+  if (!currentConnectionPair) {
+    connectionsTagA.textContent = '';
+    connectionsTagB.textContent = '';
+
+    connectionStatus.textContent =
+      connectionTags.length < 2
+        ? 'not enough tags yet'
+        : 'you have seen every pair this session';
+
+    connectionSaveBtn.disabled = true;
+    connectionSkipBtn.disabled = true;
+    return;
+  }
+
+  connectionsTagA.textContent = currentConnectionPair[0];
+  connectionsTagB.textContent = currentConnectionPair[1];
+
+  connectionStatus.textContent = '';
+  connectionSaveBtn.disabled = false;
+  connectionSkipBtn.disabled = false;
+}
+
+async function showConnections(opts = {}) {
+  setActiveView('connections');
+
+  taggingView.classList.add('hidden');
+  galleryView.classList.add('hidden');
+  connectionsView.classList.remove('hidden');
+
+  clearTagElements();
+  removeTagOverlay();
+
+  if (!opts.fromHistory) pushSnapshot();
+  else replaceSnapshot();
+
+  if (!connectionTagsLoaded) {
+    connectionStatus.textContent = 'loading tags…';
+    await loadConnectionTags();
+  }
+
+  if (connectionLoadError) return;
+
+  if (!currentConnectionPair) {
+    displayConnectionPair();
+  }
+}
+
+async function submitConnection() {
+  if (!currentConnectionPair) return;
+
+  const relationship = connectionText.value.trim();
+
+  if (!relationship) {
+    connectionStatus.textContent = 'add a connection first';
+    connectionText.focus();
+    return;
+  }
+
+  connectionSaveBtn.disabled = true;
+  connectionSkipBtn.disabled = true;
+  connectionStatus.textContent = 'saving…';
+
+  const { error } = await supabase
+    .from('tag_relationships')
+    .insert([{
+      tag_a: currentConnectionPair[0],
+      tag_b: currentConnectionPair[1],
+      relationship,
+      direction: 'none',
+      tagger_id: getTaggerId()
+    }]);
+
+  if (error) {
+    console.error('submitConnection error:', error);
+    connectionStatus.textContent = 'could not save — please try again';
+    connectionSaveBtn.disabled = false;
+    connectionSkipBtn.disabled = false;
+    return;
+  }
+
+  rememberConnectionPair(...currentConnectionPair);
+  displayConnectionPair();
+}
+
+function skipConnection() {
+  if (!currentConnectionPair) return;
+
+  rememberConnectionPair(...currentConnectionPair);
+  displayConnectionPair();
+}
+
+
 
 function goToGalleryFilteredByTag(tag) {
   setActiveView('gallery');
@@ -1427,6 +1707,7 @@ function goToGalleryFilteredByTag(tag) {
 
   taggingView.classList.add('hidden');
   galleryView.classList.remove('hidden');
+  connectionsView.classList.add('hidden');
 
   updateGalleryTagList();
   renderGallery();
@@ -1467,6 +1748,32 @@ function getCurrentGalleryOrderIds() {
 nextBtn.addEventListener('click', () => { if (images.length) goNextImage(); });
 if (prevBtn) prevBtn.addEventListener('click', () => { if (images.length) goPrevImage(); });
 galleryBtn.addEventListener('click', showGallery);
+
+if (connectionsBtn) {
+  connectionsBtn.addEventListener('click', () => showConnections());
+}
+
+if (galleryConnectionsBtn) {
+  galleryConnectionsBtn.addEventListener('click', () => showConnections());
+}
+
+if (connectionsTaggingBtn) {
+  connectionsTaggingBtn.addEventListener('click', () => showTagging());
+}
+
+if (connectionsGalleryBtn) {
+  connectionsGalleryBtn.addEventListener('click', () => showGallery());
+}
+
+connectionSaveBtn.addEventListener('click', submitConnection);
+connectionSkipBtn.addEventListener('click', skipConnection);
+
+connectionText.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    submitConnection();
+  }
+});
 
 // Gallery filter clear
 clearBtn.addEventListener('click', () => {

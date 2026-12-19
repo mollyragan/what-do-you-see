@@ -11,7 +11,9 @@
 
   <script>
     // set initial view BEFORE first paint to prevent flashing
-    const v = localStorage.getItem('activeView') || 'tagging';
+  const v = localStorage.getItem('activeView') === 'gallery'
+  ? 'gallery'
+  : 'tagging';
     document.documentElement.dataset.view = v; // "gallery" or "tagging"
   </script>
 
@@ -65,6 +67,45 @@
   </div>
 </div>
 
+<!-- CONNECTIONS VIEW -->
+<div id="connections-view" class="page">
+  <div class="connections-top-nav">
+    <button id="connections-tagging-btn">what do you see?</button>
+  </div>
+
+<div class="connections-layout">
+  <div class="connections-pair">
+    <div id="connections-tag-a" class="connection-tag"></div>
+
+    <div class="connection-entry">
+      <input
+        id="connection-text"
+        type="text"
+        placeholder="type here"
+        autocomplete="off"
+      />
+    </div>
+
+    <div id="connections-tag-b" class="connection-tag"></div>
+  </div>
+
+    <div class="connection-actions">
+    <button id="connection-save" type="button">submit</button>
+    <button id="connection-skip" type="button">skip &gt;&gt;</button>
+  </div>
+  
+  <div class="connection-hint">how are these two things related?<br>in a few words, explain the connection you see.<br>ex: [skylines] <u>are composed of many</u> [buildings] <br> <br>don't force it.<br>if you don't see a connection,<br>please skip to the next pairing. </div>
+
+
+
+  <div id="connection-status"></div>
+</div>
+
+  <div class="connections-bottom-nav">
+    <button id="connections-gallery-btn">view all</button>
+  </div>
+</div>
+
 <!-- GALLERY VIEW -->
 <div id="gallery-view" class="hidden">
   <div class="gallery-layout">
@@ -100,6 +141,7 @@
         </div>
 
         <button id="clearBtn" class="gallery-clear-btn" type="button">X</button>
+        </button>     
       </div>
 
       <ul id="gallery-tag-list"></ul>
